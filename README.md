@@ -30,6 +30,7 @@ To remove it: take it off the panel, then `sudo make uninstall`.
 | Click a workspace, or Up/Down + Enter | go there |
 | Pencil button, or F2 | rename (Enter saves, Esc cancels) |
 | Trash button, or Del | delete |
+| Drag a workspace up or down, or Ctrl+Up / Ctrl+Down | change the order |
 | "New workspace", or Ins | add one at the end and go there |
 | Scroll over the name | previous / next workspace |
 | Esc, or click elsewhere | close |
@@ -40,6 +41,9 @@ Deleting a workspace never closes windows: they move to the workspace before
 it (after it, if you delete the first one), and you are asked first if there
 are any. Any workspace can be deleted, not only the last one; the ones after
 it keep their names and windows.
+
+Reordering moves a workspace as a whole: its name and its windows go with it,
+and you stay on the workspace you were looking at.
 
 Names and the number of workspaces are saved in Xfce's own settings, so they
 survive logout and show up the same in Xfce's Workspaces settings dialog.

@@ -22,6 +22,7 @@
 #include <libwnck/libwnck.h>
 #include <xfconf/xfconf.h>
 #include <gdk/gdkkeysyms.h>
+#include <gdk/gdkx.h>
 
 #include "workspace-menu.h"
 
@@ -38,6 +39,11 @@
 #define COUNT_WAIT_MS  1000
 #define SETTLE_MS       400
 #define MAX_ATTEMPTS      4
+
+/* After moving the workspace you are on, the window manager may hand the
+ * keyboard to a window there; the drop-down takes it back for this long. */
+#define KEEP_OPEN_USEC  (700 * 1000)
+#define FOCUS_CHECK_MS   60
 
 #define BUTTON_MAX_CHARS 24
 #define ROW_MAX_CHARS    32
@@ -60,6 +66,16 @@ struct _WorkspaceMenu
 
   guint    refresh_id;
   gint64   hidden_at;
+  guint    focus_check_id;
+  gint64   keep_open_until;
+  gint     focus_after;     /* row to focus after the next rebuild, or -1 */
+
+  /* a row being dragged to a new place */
+  GtkGesture *drag;
+  struct _Row *drag_row;
+  gdouble     drag_y;
+  gboolean    dragging;
+  gint64      dropped_at;
 
   /* a workspace we asked for and want to jump to once it exists */
   gint     pending_index;
@@ -76,10 +92,11 @@ struct _WorkspaceMenu
   gboolean publish_names;   /* nobody turns saved names into visible ones */
 };
 
-typedef struct
+typedef struct _Row
 {
   WorkspaceMenu *self;
-  gint           index;
+  gint           index;     /* the workspace this row stands for */
+  gint           position;  /* where the row is shown; differs while dragged */
   GtkWidget     *row;
   GtkWidget     *stack;
   GtkWidget     *entry;
@@ -145,8 +162,20 @@ count_windows (WorkspaceMenu *self, gint index)
   return n;
 }
 
-/* The names to start a change from: one per workspace, plus room for one
- * more. While a change is still being applied, its goal is the truth. */
+/* The name to show and to start changes from. While a change is still being
+ * applied, its goal is the truth: the window manager is just not there yet. */
+static const gchar *
+shown_name (WorkspaceMenu *self, gint index)
+{
+  if (self->want_names != NULL
+      && self->want_count == workspace_count (self)
+      && index >= 0 && index < (gint) g_strv_length (self->want_names))
+    return self->want_names[index];
+
+  return workspace_name (self, index);
+}
+
+/* One name per workspace, plus room for one more. */
 static gchar **
 current_names (WorkspaceMenu *self)
 {
@@ -155,12 +184,7 @@ current_names (WorkspaceMenu *self)
   gint    i;
 
   for (i = 0; i < n; i++)
-    {
-      if (self->want_names != NULL && i < (gint) g_strv_length (self->want_names))
-        names[i] = g_strdup (self->want_names[i]);
-      else
-        names[i] = g_strdup (workspace_name (self, i));
-    }
+    names[i] = g_strdup (shown_name (self, i));
 
   return names;
 }
@@ -291,6 +315,14 @@ change_finish (WorkspaceMenu *self)
   g_clear_pointer (&self->want_names, g_strfreev);
 }
 
+/* A change ran its course: show what the workspaces really are now. */
+static void
+change_done (WorkspaceMenu *self)
+{
+  change_finish (self);
+  queue_refresh (self);
+}
+
 /*
  * One step towards want_count / want_names. Runs again whenever the window
  * manager reports a new workspace count, and on a timer otherwise:
@@ -315,7 +347,7 @@ change_step (gpointer data)
       if (self->count_requests++ >= MAX_ATTEMPTS)
         {
           self->pending_index = -1;
-          change_finish (self);
+          change_done (self);
           return G_SOURCE_REMOVE;
         }
       self->confirmed = FALSE;
@@ -334,7 +366,7 @@ change_step (gpointer data)
     {
       if (self->name_writes >= MAX_ATTEMPTS)
         {
-          change_finish (self);
+          change_done (self);
           return G_SOURCE_REMOVE;
         }
       /* saved twice and still not visible: no xfsettingsd, do its job */
@@ -354,7 +386,7 @@ change_step (gpointer data)
       return G_SOURCE_REMOVE;
     }
 
-  change_finish (self);
+  change_done (self);
 
   return G_SOURCE_REMOVE;
 }
@@ -475,7 +507,10 @@ do_delete (WorkspaceMenu *self, gint index)
     new_active = active;
 
   if (new_active != active)
-    do_switch (self, new_active, time);
+    {
+      self->keep_open_until = g_get_monotonic_time () + KEEP_OPEN_USEC;
+      do_switch (self, new_active, time);
+    }
 
   /* names move down with their workspace; one that was never given a name
    * ("Workspace 3") is renumbered so it doesn't end up in second place */
@@ -496,6 +531,70 @@ do_delete (WorkspaceMenu *self, gint index)
   names[n - 1] = NULL;
 
   change_start (self, n - 1, names, 0);
+}
+
+/* Where workspace @index ends up when @from is moved to @to. */
+static gint
+moved_index (gint index, gint from, gint to)
+{
+  if (index == from)
+    return to;
+  if (from < to && index > from && index <= to)
+    return index - 1;
+  if (from > to && index >= to && index < from)
+    return index + 1;
+  return index;
+}
+
+/*
+ * Workspaces are just numbered slots, so "moving" one means giving every
+ * affected slot the windows and the name of another, and following the
+ * workspace you are looking at to its new number.
+ */
+static void
+do_move (WorkspaceMenu *self, gint from, gint to)
+{
+  gint     n = workspace_count (self);
+  gint     active = active_index (self);
+  gint     new_active = moved_index (active, from, to);
+  guint32  time = gtk_get_current_event_time ();
+  gchar  **old_names, **names;
+  GList   *l;
+  gint     i;
+
+  if (from == to || from < 0 || to < 0 || from >= n || to >= n
+      || count_is_changing (self))
+    return;
+
+  for (l = wnck_screen_get_windows (self->screen); l != NULL; l = l->next)
+    {
+      WnckWorkspace *ws = wnck_window_get_workspace (l->data);
+      WnckWorkspace *dest;
+      gint           was, now;
+
+      if (ws == NULL) /* shown on every workspace */
+        continue;
+
+      was = wnck_workspace_get_number (ws);
+      now = moved_index (was, from, to);
+      dest = wnck_screen_get_workspace (self->screen, now);
+      if (now != was && dest != NULL)
+        wnck_window_move_to_workspace (l->data, dest);
+    }
+
+  if (new_active != active)
+    {
+      self->keep_open_until = g_get_monotonic_time () + KEEP_OPEN_USEC;
+      do_switch (self, new_active, time);
+    }
+
+  old_names = current_names (self);
+  names = g_new0 (gchar *, n + 1);
+  for (i = 0; i < n; i++)
+    names[moved_index (i, from, to)] = old_names[i];
+  g_free (old_names);
+
+  change_start (self, n, names, 0);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -552,7 +651,7 @@ static void
 row_start_rename (Row *r)
 {
   reset_rows (r->self, r);
-  gtk_entry_set_text (GTK_ENTRY (r->entry), workspace_name (r->self, r->index));
+  gtk_entry_set_text (GTK_ENTRY (r->entry), shown_name (r->self, r->index));
   gtk_stack_set_visible_child_name (GTK_STACK (r->stack), "edit");
   gtk_widget_grab_focus (r->entry);
 }
@@ -592,8 +691,8 @@ row_start_delete (Row *r)
       return;
     }
 
-  name = shorten (workspace_name (self, r->index), CONFIRM_MAX_CHARS);
-  neighbour = shorten (workspace_name (self, r->index > 0 ? r->index - 1 : 1),
+  name = shorten (shown_name (self, r->index), CONFIRM_MAX_CHARS);
+  neighbour = shorten (shown_name (self, r->index > 0 ? r->index - 1 : 1),
                        CONFIRM_MAX_CHARS);
   if (windows == 1)
     text = g_strdup_printf ("Delete “%s”? Its window moves to “%s”.", name, neighbour);
@@ -676,8 +775,13 @@ row_new (WorkspaceMenu *self, gint index, gboolean is_active, gboolean can_delet
 
   r->self = self;
   r->index = index;
+  r->position = index;
   r->row = gtk_list_box_row_new ();
   g_object_set_data_full (G_OBJECT (r->row), "wsm-row", r, g_free);
+  gtk_widget_set_tooltip_text (r->row, "Click to go there, drag to reorder");
+  /* dragging needs to hear the pointer move while the button is down */
+  gtk_widget_add_events (r->row, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
+                                 | GDK_BUTTON1_MOTION_MASK);
 
   r->stack = gtk_stack_new ();
   gtk_stack_set_hhomogeneous (GTK_STACK (r->stack), FALSE);
@@ -692,11 +796,11 @@ row_new (WorkspaceMenu *self, gint index, gboolean is_active, gboolean can_delet
   gtk_widget_set_opacity (check, is_active ? 1.0 : 0.0);
   gtk_box_pack_start (GTK_BOX (box), check, FALSE, FALSE, 0);
 
-  text = shorten (workspace_name (self, index), ROW_MAX_CHARS);
+  text = shorten (shown_name (self, index), ROW_MAX_CHARS);
   name = gtk_label_new (text);
   gtk_label_set_xalign (GTK_LABEL (name), 0.0);
-  if (g_strcmp0 (text, workspace_name (self, index)) != 0)
-    gtk_widget_set_tooltip_text (name, workspace_name (self, index));
+  if (g_strcmp0 (text, shown_name (self, index)) != 0)
+    gtk_widget_set_tooltip_text (name, shown_name (self, index));
   g_free (text);
   if (is_active)
     gtk_style_context_add_class (gtk_widget_get_style_context (name), "wsm-active");
@@ -803,6 +907,17 @@ popup_rebuild (WorkspaceMenu *self)
   gint      active = active_index (self);
   gint      i;
 
+  if (self->focus_after >= 0)
+    {
+      keep = self->focus_after;
+      in_list = TRUE;
+      self->focus_after = -1;
+    }
+
+  /* the rows are about to go, and with them whatever was being dragged */
+  self->drag_row = NULL;
+  self->dragging = FALSE;
+
   gtk_container_foreach (GTK_CONTAINER (self->list),
                          (GtkCallback) (void (*) (void)) gtk_widget_destroy, NULL);
 
@@ -879,16 +994,54 @@ popup_hide (WorkspaceMenu *self)
 
   gtk_widget_hide (self->popup);
   self->hidden_at = g_get_monotonic_time ();
+  self->keep_open_until = 0;
+  self->drag_row = NULL;
+  self->dragging = FALSE;
 
   g_signal_handlers_block_by_func (self->button, on_button_toggled, self);
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (self->button), FALSE);
   g_signal_handlers_unblock_by_func (self->button, on_button_toggled, self);
 }
 
+/*
+ * Losing the keyboard closes the drop-down - but not on the spot. Moving or
+ * deleting the workspace you are on makes the window manager switch
+ * workspaces, and it gives the keyboard to a window there. That is our own
+ * doing, so in that case the drop-down asks for the keyboard back instead.
+ */
+static gboolean
+focus_check (gpointer data)
+{
+  WorkspaceMenu *self = data;
+
+  self->focus_check_id = 0;
+
+  if (!gtk_widget_get_visible (self->popup)
+      || gtk_window_is_active (GTK_WINDOW (self->popup)))
+    return G_SOURCE_REMOVE;
+
+  if (g_get_monotonic_time () < self->keep_open_until)
+    {
+      GdkWindow *window = gtk_widget_get_window (self->popup);
+
+      self->keep_open_until = 0;
+      gtk_window_present_with_time (GTK_WINDOW (self->popup),
+                                    gdk_x11_get_server_time (window));
+      self->focus_check_id = g_timeout_add (4 * FOCUS_CHECK_MS, focus_check, self);
+    }
+  else
+    {
+      popup_hide (self);
+    }
+
+  return G_SOURCE_REMOVE;
+}
+
 static gboolean
 on_popup_focus_out (GtkWidget *popup, GdkEventFocus *event, WorkspaceMenu *self)
 {
-  popup_hide (self);
+  if (self->focus_check_id == 0)
+    self->focus_check_id = g_timeout_add (FOCUS_CHECK_MS, focus_check, self);
   return FALSE;
 }
 
@@ -920,6 +1073,171 @@ add_commit (WorkspaceMenu *self)
   popup_hide (self);
 }
 
+/* ------------------------------------------------------------------------ */
+/* Dragging rows                                                            */
+/* ------------------------------------------------------------------------ */
+
+/* Rows are shown by position, so a dragged row moves without being taken
+ * out of the list (which would break the drag). */
+static gint
+sort_rows (GtkListBoxRow *a, GtkListBoxRow *b, gpointer data)
+{
+  Row *ra = row_data (GTK_WIDGET (a));
+  Row *rb = row_data (GTK_WIDGET (b));
+
+  return (ra != NULL ? ra->position : 0) - (rb != NULL ? rb->position : 0);
+}
+
+static void
+drag_set_look (WorkspaceMenu *self, Row *r, gboolean dragging)
+{
+  GtkStyleContext *context = gtk_widget_get_style_context (r->row);
+  GdkWindow       *window = gtk_widget_get_window (self->popup);
+  GdkCursor       *cursor = NULL;
+
+  if (dragging)
+    {
+      gtk_style_context_add_class (context, "wsm-dragging");
+      cursor = gdk_cursor_new_from_name (gtk_widget_get_display (self->popup), "grabbing");
+    }
+  else
+    {
+      gtk_style_context_remove_class (context, "wsm-dragging");
+    }
+
+  if (window != NULL)
+    gdk_window_set_cursor (window, cursor);
+  g_clear_object (&cursor);
+}
+
+/* Forgets the drag and puts the rows back where they belong. */
+static void
+drag_abort (WorkspaceMenu *self)
+{
+  if (self->drag_row != NULL && self->dragging)
+    drag_set_look (self, self->drag_row, FALSE);
+
+  self->drag_row = NULL;
+  if (self->dragging)
+    {
+      self->dragging = FALSE;
+      self->dropped_at = g_get_monotonic_time ();
+      queue_refresh (self);
+    }
+}
+
+static void
+on_drag_begin (GtkGestureDrag *drag, gdouble x, gdouble y, WorkspaceMenu *self)
+{
+  GtkListBoxRow  *row = gtk_list_box_get_row_at_y (GTK_LIST_BOX (self->list), (gint) y);
+  Row            *r = row != NULL ? row_data (GTK_WIDGET (row)) : NULL;
+  const GdkEvent *event = gtk_gesture_get_last_event (GTK_GESTURE (drag), NULL);
+  GtkWidget      *pressed = event != NULL ? gtk_get_event_widget ((GdkEvent *) event) : NULL;
+
+  self->drag_row = NULL;
+  self->dragging = FALSE;
+
+  /* not from a button, not while a row is being renamed or deleted */
+  if (r == NULL || !row_is_plain (r)
+      || workspace_count (self) < 2 || count_is_changing (self)
+      || (pressed != NULL && gtk_widget_get_ancestor (pressed, GTK_TYPE_BUTTON) != NULL))
+    {
+      gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_DENIED);
+      return;
+    }
+
+  self->drag_row = r;
+  self->drag_y = y;
+}
+
+static void
+on_drag_update (GtkGestureDrag *drag, gdouble dx, gdouble dy, WorkspaceMenu *self)
+{
+  Row           *r = self->drag_row;
+  GtkListBoxRow *under;
+  Row           *other;
+  GList         *rows, *l;
+  gint           from, to, height;
+
+  if (r == NULL)
+    return;
+
+  if (!self->dragging)
+    {
+      /* a click that wobbles a little is still a click */
+      if (!gtk_drag_check_threshold (self->list, 0, 0, (gint) dx, (gint) dy))
+        return;
+
+      self->dragging = TRUE;
+      gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_CLAIMED);
+      drag_set_look (self, r, TRUE);
+    }
+
+  /* the row follows the pointer: it takes the place of the row under it */
+  height = gtk_widget_get_allocated_height (self->list);
+  under = gtk_list_box_get_row_at_y (GTK_LIST_BOX (self->list),
+                                     (gint) CLAMP (self->drag_y + dy, 0, height - 1));
+  other = under != NULL ? row_data (GTK_WIDGET (under)) : NULL;
+  if (other == NULL || other == r)
+    return;
+
+  from = r->position;
+  to = other->position;
+  rows = gtk_container_get_children (GTK_CONTAINER (self->list));
+  for (l = rows; l != NULL; l = l->next)
+    {
+      Row *each = row_data (l->data);
+
+      if (each != NULL)
+        each->position = moved_index (each->position, from, to);
+    }
+  g_list_free (rows);
+
+  gtk_list_box_invalidate_sort (GTK_LIST_BOX (self->list));
+}
+
+static void
+on_drag_end (GtkGestureDrag *drag, gdouble dx, gdouble dy, WorkspaceMenu *self)
+{
+  Row *r = self->drag_row;
+
+  if (r == NULL || !self->dragging)
+    {
+      self->drag_row = NULL;
+      return;
+    }
+
+  drag_set_look (self, r, FALSE);
+  self->drag_row = NULL;
+  self->dragging = FALSE;
+  self->dropped_at = g_get_monotonic_time ();
+
+  self->focus_after = r->position;
+  do_move (self, r->index, r->position);
+  queue_refresh (self);
+}
+
+static void
+on_drag_cancel (GtkGesture *drag, GdkEventSequence *sequence, WorkspaceMenu *self)
+{
+  drag_abort (self);
+}
+
+/* Keyboard version of dragging: the row trades places with its neighbour. */
+static void
+row_move_by (Row *r, gint step)
+{
+  WorkspaceMenu *self = r->self;
+  gint           to = r->index + step;
+
+  if (to < 0 || to >= workspace_count (self) || count_is_changing (self))
+    return;
+
+  self->focus_after = to;
+  do_move (self, r->index, to);
+  queue_refresh (self);
+}
+
 static gboolean
 on_popup_key_press (GtkWidget *popup, GdkEventKey *event, WorkspaceMenu *self)
 {
@@ -928,7 +1246,9 @@ on_popup_key_press (GtkWidget *popup, GdkEventKey *event, WorkspaceMenu *self)
 
   if (event->keyval == GDK_KEY_Escape)
     {
-      if (!reset_rows (self, NULL))
+      if (self->dragging)
+        drag_abort (self);
+      else if (!reset_rows (self, NULL))
         popup_hide (self);
       return TRUE;
     }
@@ -947,6 +1267,12 @@ on_popup_key_press (GtkWidget *popup, GdkEventKey *event, WorkspaceMenu *self)
   r = focused_row (self);
   if (r != NULL && row_is_plain (r))
     {
+      if ((event->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK)) != 0
+          && (event->keyval == GDK_KEY_Up || event->keyval == GDK_KEY_Down))
+        {
+          row_move_by (r, event->keyval == GDK_KEY_Up ? -1 : 1);
+          return TRUE;
+        }
       if (event->keyval == GDK_KEY_F2)
         {
           row_start_rename (r);
@@ -967,7 +1293,9 @@ on_row_activated (GtkListBox *list, GtkListBoxRow *row, WorkspaceMenu *self)
 {
   Row *r = row_data (GTK_WIDGET (row));
 
-  if (r == NULL || !row_is_plain (r))
+  /* letting go of a dragged row is not a click on it */
+  if (r == NULL || !row_is_plain (r) || self->dragging
+      || g_get_monotonic_time () - self->dropped_at < REOPEN_GUARD_USEC)
     return;
 
   do_switch (self, r->index, gtk_get_current_event_time ());
@@ -1000,6 +1328,7 @@ popup_build (WorkspaceMenu *self)
     ".wsm-popup list { background: none; }"
     ".wsm-row { padding: 3px 6px; min-height: 30px; }"
     ".wsm-active { font-weight: bold; }"
+    ".wsm-dragging { background-color: alpha(currentColor, 0.16); }"
     ".wsm-icon { padding: 3px; min-width: 22px; min-height: 22px; }"
     ".wsm-add { padding: 4px 6px; }";
   GtkCssProvider *provider;
@@ -1033,7 +1362,17 @@ popup_build (WorkspaceMenu *self)
   self->list = gtk_list_box_new ();
   gtk_list_box_set_selection_mode (GTK_LIST_BOX (self->list), GTK_SELECTION_NONE);
   gtk_widget_set_size_request (self->list, 260, -1);
+  gtk_list_box_set_sort_func (GTK_LIST_BOX (self->list), sort_rows, NULL, NULL);
   g_signal_connect (self->list, "row-activated", G_CALLBACK (on_row_activated), self);
+
+  /* watches presses anywhere in the list, before the rows get them */
+  self->drag = gtk_gesture_drag_new (self->list);
+  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (self->drag),
+                                              GTK_PHASE_CAPTURE);
+  g_signal_connect (self->drag, "drag-begin", G_CALLBACK (on_drag_begin), self);
+  g_signal_connect (self->drag, "drag-update", G_CALLBACK (on_drag_update), self);
+  g_signal_connect (self->drag, "drag-end", G_CALLBACK (on_drag_end), self);
+  g_signal_connect (self->drag, "cancel", G_CALLBACK (on_drag_cancel), self);
   gtk_box_pack_start (GTK_BOX (frame), self->list, FALSE, FALSE, 0);
 
   gtk_box_pack_start (GTK_BOX (frame),
@@ -1089,7 +1428,7 @@ button_update (WorkspaceMenu *self)
       return;
     }
 
-  name = workspace_name (self, active);
+  name = shown_name (self, active);
   text = shorten (name, BUTTON_MAX_CHARS);
   gtk_label_set_text (GTK_LABEL (self->label), text);
   g_free (text);
@@ -1153,7 +1492,7 @@ refresh (gpointer data)
     }
 
   button_update (self);
-  if (gtk_widget_get_visible (self->popup))
+  if (gtk_widget_get_visible (self->popup) && !self->dragging)
     popup_rebuild (self);
 
   /* the window manager delivered the workspace count a change waits for */
@@ -1212,6 +1551,7 @@ workspace_menu_new (GtkWidget *toggle_button)
 
   self->pending_index = -1;
   self->want_count = -1;
+  self->focus_after = -1;
 
   /* Without xfconf everything still works, the changes just aren't saved. */
   if (xfconf_init (&error))
@@ -1263,6 +1603,8 @@ workspace_menu_free (WorkspaceMenu *self)
 
   if (self->refresh_id != 0)
     g_source_remove (self->refresh_id);
+  if (self->focus_check_id != 0)
+    g_source_remove (self->focus_check_id);
   change_finish (self);
 
   g_signal_handlers_disconnect_by_data (self->screen, self);
@@ -1271,6 +1613,7 @@ workspace_menu_free (WorkspaceMenu *self)
   g_signal_handlers_disconnect_by_data (self->button, self);
 
   gtk_widget_destroy (self->popup);
+  g_clear_object (&self->drag);
   if (self->channel != NULL)
     xfconf_shutdown ();
   g_free (self);
