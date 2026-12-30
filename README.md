@@ -59,3 +59,7 @@ survive logout and show up the same in Xfce's Workspaces settings dialog.
 
 Built and tested on Xubuntu 26.04 (Xfce 4.20), in an X11 session. It does not
 support Wayland sessions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
