@@ -1,0 +1,8 @@
+[Xfce Panel]
+Type=X-XFCE-PanelPlugin
+Encoding=UTF-8
+Name=Workspace Menu
+Comment=Shows the current workspace name; click to switch, add, rename or delete workspaces
+Icon=org.xfce.panel.pager
+X-XFCE-Module=workspace-menu
+X-XFCE-API=2.0
